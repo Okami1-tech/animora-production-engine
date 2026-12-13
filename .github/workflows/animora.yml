@@ -1,0 +1,87 @@
+
+name: ANIMORA Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_number:
+        description: Episode number
+        required: true
+        default: "1"
+        type: string
+
+      mode:
+        description: Production mode
+        required: true
+        default: script
+        type: choice
+        options:
+          - script
+          - images
+          - full
+
+      max_shots:
+        description: Maximum generated shots
+        required: true
+        default: "2"
+        type: string
+
+      confirm_paid_generation:
+        description: I authorize paid OpenAI API generation
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  produce:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+
+      EPISODE_NUMBER: ${{ inputs.episode_number }}
+      ANIMORA_MODE: ${{ inputs.mode }}
+      MAX_SHOTS: ${{ inputs.max_shots }}
+      ALLOW_PAID_GENERATION: ${{ inputs.confirm_paid_generation }}
+
+      OPENAI_TEXT_MODEL: gpt-6-luna
+      OPENAI_IMAGE_MODEL: gpt-image-2.6-flare
+      OPENAI_VIDEO_MODEL: sora-2
+      OPENAI_TTS_MODEL: gpt-4o-mini-tts
+
+    steps:
+      - name: Get repository files
+        uses: actions/checkout@v4
+
+      - name: Install Blender and FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y blender ffmpeg
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install libraries
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install openai requests
+
+      - name: Run ANIMORA
+        run: python main.py
+
+      - name: Save production outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: animora-episode-${{ inputs.episode_number }}
+          path: productions/
+          if-no-files-found: warn
+          retention-days: 7
