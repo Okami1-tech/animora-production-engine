@@ -5,7 +5,6 @@ import json
 import base64
 import shutil
 import subprocess
-import textwrap
 from pathlib import Path
 
 import requests
@@ -14,8 +13,7 @@ from openai import OpenAI
 
 # ============================================================
 # ANIMORA ORIGINALS — CINEMATIC PRODUCTION ENGINE
-# Series: OPEN UNTIL DAWN
-# Episode 1: THE RETURN
+# OPEN UNTIL DAWN — EPISODE 1: THE RETURN
 # ============================================================
 
 ROOT = Path(__file__).parent
@@ -49,8 +47,7 @@ CHARACTERS = {
         "voice": "marin",
         "description": (
             "A 26-year-old woman with warm brown skin, expressive dark "
-            "eyes, shoulder-length natural dark hair, and a thoughtful "
-            "face. Her appearance must remain consistent."
+            "eyes, shoulder-length natural dark hair, and a thoughtful face."
         ),
         "direction": "Natural, emotionally expressive young adult woman."
     },
@@ -88,11 +85,7 @@ CHARACTERS = {
     }
 }
 
-CHARACTER_NAMES = ", ".join(CHARACTERS.keys())
-
-client = OpenAI(
-    api_key=os.getenv("OPENAI_API_KEY")
-)
+client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
 
 
 # ============================================================
@@ -124,17 +117,18 @@ def check_environment():
     if shutil.which("ffmpeg") is None:
         raise RuntimeError("FFmpeg is not installed.")
 
+    if shutil.which("ffprobe") is None:
+        raise RuntimeError("FFprobe is not installed.")
+
     print("Environment checks passed.")
 
 
 def word_count(script):
-    total = 0
-
-    for scene in script["scenes"]:
-        for line in scene["dialogue"]:
-            total += len(line["text"].split())
-
-    return total
+    return sum(
+        len(line.get("text", "").split())
+        for scene in script["scenes"]
+        for line in scene["dialogue"]
+    )
 
 
 def clean_json(text):
@@ -158,111 +152,15 @@ def clean_json(text):
     return json.loads(text[start:end + 1])
 
 
-# ============================================================
-# 1. SCREENPLAY
-# ============================================================
-
-def create_screenplay():
-    print("\n[1/5] WRITING SCREENPLAY...")
-
-    prompt = f"""
-You are the head writer of a world-class cinematic animated drama studio.
-
-Create a complete, emotionally compelling screenplay for:
-
-SERIES: OPEN UNTIL DAWN
-EPISODE 1: THE RETURN
-GENRE: Human drama, family, relationships, secrets and ambition.
-SETTING: Bellhaven, a fictional coastal city.
-MAIN LOCATION: Morrow's, an old family diner.
-
-STORY:
-Lena Morrow, 26, returns to Bellhaven after the death of her mother,
-Evelyn. She intends to sell the old family diner, Morrow's.
-
-But the diner is deeply connected to the lives of the people around it.
-Daniel, Maya and Elias each have their own relationship with the place.
-As Lena discovers old memories, letters and uncomfortable truths,
-she begins questioning whether leaving is really what she wants.
-
-She has 30 days to decide what to do with the diner.
-
-CHARACTERS:
-LENA: 26, the daughter returning home.
-DANIEL: 31, thoughtful and quietly dependable.
-MAYA: 24, confident, expressive and emotionally perceptive.
-ELIAS: 22, connected to the Morrow family.
-EVELYN: Lena's late mother, appearing through memories and letters.
-
-CHARACTER APPEARANCE:
-{json.dumps(CHARACTERS, indent=2)}
-
-IMPORTANT PRODUCTION REQUIREMENTS:
-
-1. Write between 10 and 16 scenes.
-2. Target 1,100–1,300 spoken words.
-3. The finished episode must be suitable for 8–10 minutes.
-4. Use substantial natural conversations, not narration-only storytelling.
-5. Every scene must move the story forward.
-6. Give every character a distinct personality and voice.
-7. Dialogue must sound natural, not like an essay.
-8. Include pauses, interruptions, emotional reactions and subtext.
-9. Do not rush emotional moments.
-10. Do not resolve the entire series conflict in episode one.
-11. Include a compelling opening and an ending that makes viewers
-    want episode two.
-12. Do not include camera instructions inside dialogue.
-13. Do not create additional speaking characters.
-14. Do not use a narrator.
-15. Keep the characters' appearance consistent throughout.
-
-Return ONLY valid JSON in this exact structure:
-
-{{
-  "title": "The Return",
-  "series": "Open Until Dawn",
-  "episode": 1,
-  "logline": "One sentence",
-  "scenes": [
-    {{
-      "location": "Location",
-      "time": "Morning, afternoon, evening or night",
-      "visual": "Detailed cinematic visual description of the scene.",
-      "camera": "Specific cinematic camera direction.",
-      "mood": "Emotional mood",
-      "dialogue": [
-        {{
-          "character": "LENA",
-          "text": "Full spoken dialogue.",
-          "emotion": "Emotional delivery direction"
-        }}
-      ]
-    }}
-  ]
-}}
-
-Each scene must have at least two dialogue lines.
-Use only these character names:
-{CHARACTER_NAMES}
-
-Do not return Markdown or explanations.
-"""
-
-    response = client.responses.create(
-        model=TEXT_MODEL,
-        input=prompt
-    )
-
-    script = clean_json(response.output_text)
-
+def validate_screenplay(script):
     if not isinstance(script.get("scenes"), list):
         raise RuntimeError("Screenplay has no valid scenes.")
 
-    scene_count = len(script["scenes"])
+    count = len(script["scenes"])
 
-    if not MIN_SCENES <= scene_count <= MAX_SCENES:
+    if not MIN_SCENES <= count <= MAX_SCENES:
         raise RuntimeError(
-            f"Invalid scene count: {scene_count}. "
+            f"Invalid scene count: {count}. "
             f"Expected {MIN_SCENES}–{MAX_SCENES}."
         )
 
@@ -290,19 +188,170 @@ Do not return Markdown or explanations.
 
             line["character"] = character
 
+    return script
+
+
+# ============================================================
+# 1. SCREENPLAY GENERATION
+# ============================================================
+
+def create_screenplay():
+    print("\n[1/5] WRITING SCREENPLAY...")
+
+    prompt = """
+You are the head writer of a world-class cinematic animated drama studio.
+
+Create a complete, emotionally compelling screenplay for:
+
+SERIES: OPEN UNTIL DAWN
+EPISODE 1: THE RETURN
+GENRE: Human drama, family, relationships, secrets and ambition.
+SETTING: Bellhaven, a fictional coastal city.
+MAIN LOCATION: Morrow's, an old family diner.
+
+STORY:
+
+Lena Morrow, 26, returns to Bellhaven after the death of her mother,
+Evelyn. She intends to sell the old family diner, Morrow's.
+
+But the diner is deeply connected to the lives of the people around it.
+Daniel, Maya and Elias each have their own relationship with the place.
+
+As Lena discovers old memories, letters and uncomfortable truths,
+she begins questioning whether leaving is really what she wants.
+
+She has 30 days to decide what to do with the diner.
+
+CHARACTERS:
+
+LENA: 26, the daughter returning home.
+DANIEL: 31, thoughtful and quietly dependable.
+MAYA: 24, confident and emotionally perceptive.
+ELIAS: 22, connected to the Morrow family.
+EVELYN: Lena's late mother, appearing through memories and letters.
+
+PRODUCTION REQUIREMENTS:
+
+1. Write between 10 and 16 scenes.
+2. Target 1,100–1,300 spoken words.
+3. Suitable for an 8–10 minute episode.
+4. Use substantial natural conversations, not narration-only storytelling.
+5. Every scene must move the story forward.
+6. Give every character a distinct personality and voice.
+7. Dialogue must sound natural, not like an essay.
+8. Include pauses, interruptions and emotional reactions.
+9. Do not rush emotional moments.
+10. Do not resolve the entire series conflict in episode one.
+11. Include a compelling opening and an ending that makes viewers
+    want episode two.
+12. No narrator.
+13. Do not introduce additional speaking characters.
+14. Keep character appearances consistent.
+
+Return ONLY valid JSON in this exact structure:
+
+{
+  "title": "The Return",
+  "series": "Open Until Dawn",
+  "episode": 1,
+  "logline": "One sentence",
+  "scenes": [
+    {
+      "location": "Location",
+      "time": "Morning, afternoon, evening or night",
+      "visual": "Detailed cinematic visual description.",
+      "camera": "Specific cinematic camera direction.",
+      "mood": "Emotional mood",
+      "dialogue": [
+        {
+          "character": "LENA",
+          "text": "Full spoken dialogue.",
+          "emotion": "Emotional delivery direction"
+        }
+      ]
+    }
+  ]
+}
+
+Use only these speaking character names:
+LENA, DANIEL, MAYA, ELIAS, EVELYN.
+
+Do not return Markdown or explanations.
+"""
+
+    response = client.responses.create(
+        model=TEXT_MODEL,
+        input=prompt
+    )
+
+    script = clean_json(response.output_text)
+    script = validate_screenplay(script)
+
     words = word_count(script)
+
+    # Automatically expand short screenplays.
+    if words < MIN_WORDS:
+        print(
+            f"Screenplay has {words} words. "
+            "Expanding dialogue before production..."
+        )
+
+        expansion_prompt = f"""
+You are a professional cinematic screenplay editor.
+
+Expand this screenplay to between 1,100 and 1,300 spoken words.
+
+CURRENT WORD COUNT: {words}
+
+IMPORTANT:
+- Preserve the existing story and plot.
+- Keep all existing characters.
+- Keep the existing scene count.
+- Expand conversations naturally.
+- Add meaningful emotional exchanges and realistic reactions.
+- Give characters distinct voices.
+- Do not use repetitive filler.
+- Do not add a narrator.
+- Do not introduce new characters.
+- Do not change the ending.
+- Keep the exact JSON structure.
+- Return ONLY valid JSON.
+
+SCREENPLAY:
+{json.dumps(script, ensure_ascii=False)}
+"""
+
+        expanded = client.responses.create(
+            model=TEXT_MODEL,
+            input=expansion_prompt
+        )
+
+        script = clean_json(expanded.output_text)
+        script = validate_screenplay(script)
+        words = word_count(script)
+
+        print(f"Expanded screenplay: {words} spoken words.")
 
     if not MIN_WORDS <= words <= MAX_WORDS:
         raise RuntimeError(
-            f"Screenplay contains {words} spoken words. "
+            f"Screenplay contains {words} words after expansion. "
             f"Expected {MIN_WORDS}–{MAX_WORDS}. "
             "No images or voices have been generated."
         )
 
-    with open(OUT / "screenplay.json", "w", encoding="utf-8") as file:
-        json.dump(script, file, indent=2, ensure_ascii=False)
+    with open(
+        OUT / "screenplay.json",
+        "w",
+        encoding="utf-8"
+    ) as file:
+        json.dump(
+            script,
+            file,
+            indent=2,
+            ensure_ascii=False
+        )
 
-    print(f"Screenplay accepted: {scene_count} scenes.")
+    print(f"Screenplay accepted: {len(script['scenes'])} scenes.")
     print(f"Spoken words: {words}")
 
     return script
@@ -344,11 +393,10 @@ CHARACTER APPEARANCE REFERENCE:
 ART DIRECTION:
 High-end theatrical animated drama.
 Beautiful cinematic lighting.
-Realistic materials and detailed environments.
+Detailed environments and realistic materials.
 Expressive faces and believable body language.
 Natural proportions.
 Carefully composed cinematic framing.
-Subtle filmic color grading.
 Professional feature-film quality.
 
 CAMERA:
@@ -356,9 +404,9 @@ CAMERA:
 
 CONTINUITY:
 Characters must retain their established facial features,
-skin tones, hairstyles, ages and clothing throughout the film.
-Do not add text, subtitles, logos or watermarks.
+skin tones, hairstyles and ages throughout the film.
 
+Do not add text, subtitles, logos or watermarks.
 Landscape 16:9 composition.
 """
 
@@ -411,7 +459,8 @@ def create_dialogue_audio(script):
                 input=line["text"],
                 instructions=(
                     f"{details['direction']} "
-                    f"Emotional direction: {line.get('emotion', 'Natural')}. "
+                    f"Emotional direction: "
+                    f"{line.get('emotion', 'Natural')}. "
                     "Speak naturally, with realistic pacing and clear "
                     "pronunciation. Avoid robotic delivery. "
                     "Do not read stage directions."
@@ -485,19 +534,17 @@ def create_video(script, image_paths, audio_items):
         audio_path = item["audio"]
 
         duration = get_audio_duration(audio_path)
-
         clip_path = CLIPS / f"clip_{index:03d}.mp4"
 
         frames = max(1, int(duration * FPS))
 
-        # Gentle cinematic movement across each still image.
         zoom_filter = (
-            f"scale=2200:1238,"
-            f"zoompan=z='min(zoom+0.00035,1.08)':"
-            f"x='iw/2-(iw/zoom/2)':"
-            f"y='ih/2-(ih/zoom/2)':"
+            "scale=2200:1238,"
+            "zoompan=z='min(zoom+0.00035,1.08)':"
+            "x='iw/2-(iw/zoom/2)':"
+            "y='ih/2-(ih/zoom/2)':"
             f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
-            f"format=yuv420p"
+            "format=yuv420p"
         )
 
         run([
@@ -533,9 +580,7 @@ def create_video(script, image_paths, audio_items):
 
         timeline = end
 
-        print(
-            f"Rendered dialogue clip {index}/{len(audio_items)}"
-        )
+        print(f"Rendered clip {index}/{len(audio_items)}")
 
     concat_file = ASSETS / "concat.txt"
 
@@ -545,6 +590,7 @@ def create_video(script, image_paths, audio_items):
             file.write(f"file '{safe_path}'\n")
 
     subtitle_file = OUT / "subtitles.srt"
+
     subtitle_file.write_text(
         "\n".join(subtitles),
         encoding="utf-8"
@@ -561,7 +607,6 @@ def create_video(script, image_paths, audio_items):
         str(raw_video)
     ])
 
-    # Add a quiet ambient musical bed.
     final_video = OUT / "OPEN_UNTIL_DAWN_EPISODE_01.mp4"
 
     subtitle_path = str(subtitle_file.resolve())
@@ -632,12 +677,10 @@ def send_to_telegram(video_path):
         print("Telegram secrets missing. Video remains in artifact.")
         return
 
-    size = video_path.stat().st_size
-
-    if size > TELEGRAM_LIMIT:
+    if video_path.stat().st_size > TELEGRAM_LIMIT:
         print(
-            "Video exceeds the Telegram upload limit configured "
-            "for this workflow. It will remain in GitHub artifacts."
+            "Video exceeds the configured Telegram upload limit. "
+            "It will remain in GitHub artifacts."
         )
         return
 
@@ -688,11 +731,13 @@ def main():
 
     script = create_screenplay()
 
-    print("\nPaid production will now begin:")
+    print("\nSCREENPLAY APPROVED")
     print(f"Scenes: {len(script['scenes'])}")
     print(f"Spoken words: {word_count(script)}")
     print(f"Image model: {IMAGE_MODEL}")
     print(f"Voice model: {TTS_MODEL}")
+
+    print("\nPaid image and audio generation is starting.")
 
     images = create_scene_images(script)
     audio = create_dialogue_audio(script)
