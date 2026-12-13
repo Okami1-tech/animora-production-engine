@@ -1,24 +1,39 @@
-name: ANIMORA Zero-Cost Production
+
+name: ANIMORA Cinematic Production
 
 on:
   workflow_dispatch:
+    inputs:
+      approve_paid_generation:
+        description: "I approve paid OpenAI API generation"
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   produce:
-    name: Produce OPEN UNTIL DAWN
+    name: Produce cinematic episode
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 360
+
+    if: ${{ inputs.approve_paid_generation == true }}
 
     env:
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHANNEL_ID: ${{ secrets.TELEGRAM_CHANNEL_ID }}
+
+      TEXT_MODEL: gpt-6-luna
+      IMAGE_MODEL: gpt-image-2.6-flare
+      TTS_MODEL: gpt-4o-mini-tts
+
       PYTHONUNBUFFERED: "1"
 
     steps:
-      - name: Get ANIMORA source code
+      - name: Checkout ANIMORA
         uses: actions/checkout@v7
 
       - name: Install Python
@@ -26,29 +41,37 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install free production software
+      - name: Install FFmpeg and fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg espeak-ng fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
-      - name: Install Python libraries
+      - name: Install Python packages
         run: |
           python -m pip install --upgrade pip
-          python -m pip install Pillow requests
+          python -m pip install openai requests
 
-      - name: Check production tools
+      - name: Check environment
         run: |
           python --version
           ffmpeg -version
-          espeak-ng --version
+          ffprobe -version
 
-      - name: Produce ANIMORA episode
+      - name: Validate secrets
+        run: |
+          python - <<'PY'
+          import os
+          assert os.getenv("OPENAI_API_KEY"), "Missing OpenAI key"
+          print("OpenAI key is present.")
+          PY
+
+      - name: Generate ANIMORA episode
         run: python main.py
 
-      - name: Save completed production
+      - name: Upload finished episode
         uses: actions/upload-artifact@v7
         with:
           name: ANIMORA-OPEN-UNTIL-DAWN-EPISODE-01
           path: productions/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 14
