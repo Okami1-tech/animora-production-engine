@@ -1,488 +1,517 @@
-
 import os
 import re
-import json
-import time
-import base64
+import sys
+import math
+import wave
+import struct
+import random
 import shutil
 import subprocess
 from pathlib import Path
+from PIL import Image, ImageDraw, ImageFont
 
-import requests
-from openai import OpenAI
+ROOT = Path(__file__).parent
+OUT = ROOT / "productions"
+WORK = OUT / "working"
+W, H = 1280, 720
+FPS = 24
 
-OUT = Path("productions")
-OUT.mkdir(exist_ok=True)
+EPISODE = 1
+try:
+    EPISODE = int(os.getenv("EPISODE_NUMBER", "1"))
+except ValueError:
+    pass
 
-API_KEY = os.getenv("OPENAI_API_KEY", "")
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "")
-CHANNEL_ID = os.getenv("TELEGRAM_CHANNEL_ID", "-1005692701707")
+TITLE = "THE RETURN"
+SERIES = "OPEN UNTIL DAWN"
 
-TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-6-luna")
-IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-flare")
-VIDEO_MODEL = os.getenv("OPENAI_VIDEO_MODEL", "sora-2")
-TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
-
-PAID_OK = os.getenv("ALLOW_PAID_GENERATION", "false").lower() == "true"
-MODE = os.getenv("ANIMORA_MODE", "script")
-EPISODE = os.getenv("EPISODE_NUMBER", "1")
-MAX_SHOTS = min(max(int(os.getenv("MAX_SHOTS", "2")), 1), 30)
-
-BIBLE = """
-OPEN UNTIL DAWN
-Some people come in looking for a meal.
-Others come in because they have nowhere else to go.
-
-Bellhaven is a fictional coastal city.
-Morrow's is an old family diner.
-
-Lena Morrow, 26, returns after her mother Evelyn dies.
-She plans to sell the diner but discovers its importance
-to the community. She has 30 days to decide.
-
-Daniel Reed, 31: quiet diner regular.
-Maya Brooks, 24: outspoken waitress.
-Elias Morrow, 22: Lena's younger brother.
-Evelyn Morrow: deceased mother, present through memories.
-
-Original cinematic 3D animated human drama.
-Global English-speaking audience.
-Natural dialogue, expressive performances,
-consistent character designs and cinematic lighting.
-"""
-
-def log(message):
-    print("[ANIMORA]", message, flush=True)
-
-def command(args):
-    log("Running: " + " ".join(map(str, args)))
-    subprocess.run(args, check=True)
-
-def client():
-    if not PAID_OK:
-        raise RuntimeError(
-            "Paid generation is disabled. Enable the confirmation "
-            "in the GitHub Actions workflow only after checking billing."
-        )
-    if not API_KEY:
-        raise RuntimeError("OPENAI_API_KEY secret is missing.")
-    return OpenAI(api_key=API_KEY, timeout=1800, max_retries=3)
-
-def parse_json(value):
-    value = value.strip()
-    value = re.sub(r"^```json\s*", "", value)
-    value = re.sub(r"\s*```$", "", value)
-    return json.loads(value)
-
-def write_screenplay(data, folder):
-    lines = [
-        f"OPEN UNTIL DAWN — EPISODE {EPISODE}",
-        data.get("title", ""),
-        data.get("logline", ""),
-        ""
-    ]
-
-    for scene in data.get("scenes", []):
-        lines += [
-            "",
-            scene.get("location", ""),
-            scene.get("visual", ""),
-            scene.get("action", ""),
-            "CAMERA: " + scene.get("camera", ""),
-            "LIGHTING: " + scene.get("lighting", "")
-        ]
-
-        for dialogue in scene.get("dialogue", []):
-            lines.append(
-                f"{dialogue.get('character', '').upper()}: "
-                f"{dialogue.get('line', '')}"
-            )
-
-        lines.append("SOUND: " + scene.get("sound", ""))
-
-    lines += ["", "ENDING HOOK", data.get("ending_hook", "")]
-    path = folder / "screenplay.txt"
-    path.write_text("\n".join(lines), encoding="utf-8")
-    return path
-
-def create_story(client, folder):
-    prompt = f"""
-You are the showrunner of an original cinematic animated drama.
-
-Series bible:
-{BIBLE}
-
-Write episode {EPISODE}.
-
-Return ONLY valid JSON:
-{{
- "title": "episode title",
- "logline": "one sentence",
- "continuity_notes": ["..."],
- "scenes": [
-  {{
-   "location": "INT. MORROW'S DINER - NIGHT",
-   "visual": "detailed visual description",
-   "action": "physical action",
-   "camera": "camera direction",
-   "lighting": "lighting direction",
-   "dialogue": [
-    {{
-     "character": "Lena Morrow",
-     "line": "spoken dialogue",
-     "emotion": "performance direction"
-    }}
-   ],
-   "sound": "ambience and sound effects",
-   "video_prompt": "detailed cinematic shot prompt"
-  }}
- ],
- "ending_hook": "..."
-}}
-
-Write 6-8 substantial scenes.
-Use complete conversations, not narration summaries.
-Make characters emotionally complex and consistent.
-Do not resolve the entire season in one episode.
-Every scene must have a filmable visual action.
-"""
-
-    response = client.responses.create(
-        model=TEXT_MODEL,
-        instructions="Write original premium television screenplays. Return JSON only.",
-        input=prompt,
-        max_output_tokens=12000
-    )
-
-    data = parse_json(response.output_text)
-    (folder / "episode.json").write_text(
-        json.dumps(data, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
-    write_screenplay(data, folder)
-    return data
-
-def create_image(client, scene, number, folder):
-    prompt = f"""
-Create a cinematic 3D animated film still.
-
-Series visual continuity:
-{BIBLE}
-
-Scene:
-{scene.get('visual')}
-
-Action:
-{scene.get('action')}
-
-Location:
-{scene.get('location')}
-
-Lighting:
-{scene.get('lighting')}
-
-Camera:
-{scene.get('camera')}
-
-Wide cinematic composition, expressive natural faces,
-consistent character appearances, detailed environment,
-professional animated-film quality, no text or logos.
-"""
-
-    result = client.images.generate(
-        model=IMAGE_MODEL,
-        prompt=prompt,
-        size="1536x1024",
-        quality="medium",
-        n=1
-    )
-
-    image_data = base64.b64decode(result.data[0].b64_json)
-    path = folder / f"scene_{number:02d}.png"
-    path.write_bytes(image_data)
-    return path
-
-def create_video(scene, number, folder):
-    headers = {"Authorization": f"Bearer {API_KEY}"}
-
-    prompt = f"""
-Original cinematic 3D animated drama.
-
-Series continuity:
-{BIBLE}
-
-Scene:
-{scene.get('visual')}
-
-Action:
-{scene.get('action')}
-
-Camera:
-{scene.get('camera')}
-
-Lighting:
-{scene.get('lighting')}
-
-Dialogue direction:
-{scene.get('video_prompt')}
-
-One continuous cinematic shot.
-Natural body movement and subtle facial acting.
-Consistent characters. No subtitles or text.
-"""
-
-    response = requests.post(
-        "https://api.openai.com/v1/videos",
-        headers=headers,
-        data={
-            "model": VIDEO_MODEL,
-            "prompt": prompt,
-            "size": "1280x720",
-            "seconds": "8"
-        },
-        timeout=180
-    )
-
-    if not response.ok:
-        raise RuntimeError("Video request failed: " + response.text[:1000])
-
-    video_id = response.json()["id"]
-    log(f"Video job created: {video_id}")
-
-    deadline = time.time() + 3600
-
-    while time.time() < deadline:
-        time.sleep(15)
-
-        result = requests.get(
-            f"https://api.openai.com/v1/videos/{video_id}",
-            headers=headers,
-            timeout=90
-        )
-        result.raise_for_status()
-
-        status = result.json()
-        state = status.get("status")
-        log(f"Shot {number}: {state}")
-
-        if state == "completed":
-            break
-
-        if state in ("failed", "cancelled"):
-            raise RuntimeError(str(status))
-    else:
-        raise TimeoutError("Video generation timed out.")
-
-    download = requests.get(
-        f"https://api.openai.com/v1/videos/{video_id}/content",
-        headers=headers,
-        timeout=600
-    )
-    download.raise_for_status()
-
-    path = folder / f"shot_{number:02d}.mp4"
-    path.write_bytes(download.content)
-    return path
-
-def create_dialogue_audio(client, data, folder):
-    """
-    Creates separate character dialogue recordings.
-    These are archived separately; automatic lip-sync alignment
-    is not yet implemented in this first version.
-    """
-    voice_map = {
-        "Lena Morrow": "coral",
-        "Daniel Reed": "onyx",
-        "Maya Brooks": "shimmer",
-        "Elias Morrow": "echo"
+SCENES = [
+    {
+        "place": "BELLEHAVEN — EVENING",
+        "speaker": "NARRATOR",
+        "voice": "en-us+m3",
+        "line": "In Bellhaven, some doors close quietly. Others wait years for someone to come home.",
+        "mood": "coast",
+        "people": ["LENA"]
+    },
+    {
+        "place": "MORROW'S DINER — OUTSIDE",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "Thirty days. That's all I need. Sell the place, settle everything, and leave.",
+        "mood": "street",
+        "people": ["LENA"]
+    },
+    {
+        "place": "MORROW'S DINER — INSIDE",
+        "speaker": "MAYA",
+        "voice": "en-us+f4",
+        "line": "You really came back. I wasn't sure you would.",
+        "mood": "diner",
+        "people": ["MAYA", "LENA"]
+    },
+    {
+        "place": "MORROW'S DINER — COUNTER",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "I didn't come back to stay, Maya. I'm only here to handle the paperwork.",
+        "mood": "diner",
+        "people": ["LENA", "MAYA"]
+    },
+    {
+        "place": "THE EMPTY TABLE",
+        "speaker": "DANIEL",
+        "voice": "en-us+m2",
+        "line": "Your mother used to leave that table open every night.",
+        "mood": "diner",
+        "people": ["DANIEL"]
+    },
+    {
+        "place": "THE EMPTY TABLE",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "Why? Nobody has sat there since I was a child.",
+        "mood": "diner",
+        "people": ["LENA", "DANIEL"]
+    },
+    {
+        "place": "MORROW'S DINER — WINDOW",
+        "speaker": "DANIEL",
+        "voice": "en-us+m2",
+        "line": "Because sometimes someone needs a place before they know how to ask for one.",
+        "mood": "rain",
+        "people": ["DANIEL"]
+    },
+    {
+        "place": "MORROW'S DINER — BACK ROOM",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "She never told me any of this. Not once.",
+        "mood": "room",
+        "people": ["LENA"]
+    },
+    {
+        "place": "THE OLD LETTER",
+        "speaker": "NARRATOR",
+        "voice": "en-us+m3",
+        "line": "That night, Lena found a letter hidden beneath her mother's old recipe book.",
+        "mood": "room",
+        "people": ["LENA"]
+    },
+    {
+        "place": "THE OLD LETTER",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "My darling girl. If you're reading this, perhaps you've finally come home.",
+        "mood": "room",
+        "people": ["LENA"]
+    },
+    {
+        "place": "MORROW'S DINER — BEFORE DAWN",
+        "speaker": "LENA",
+        "voice": "en-us+f3",
+        "line": "Thirty days. Maybe I should spend them listening before I decide.",
+        "mood": "dawn",
+        "people": ["LENA"]
+    },
+    {
+        "place": "MORROW'S DINER — SUNRISE",
+        "speaker": "NARRATOR",
+        "voice": "en-us+m3",
+        "line": "She had come to close a chapter. She had no idea how many lives were waiting inside it.",
+        "mood": "dawn",
+        "people": ["LENA"]
     }
+]
 
-    count = 0
+CHARACTERS = {
+    "LENA": {"skin": (184, 119, 91), "hair": (35, 25, 25), "coat": (91, 45, 70)},
+    "MAYA": {"skin": (126, 78, 58), "hair": (25, 20, 22), "coat": (50, 100, 103)},
+    "DANIEL": {"skin": (191, 139, 106), "hair": (37, 32, 29), "coat": (48, 60, 83)}
+}
 
-    for scene in data.get("scenes", []):
-        for line in scene.get("dialogue", []):
-            text = line.get("line", "")
-            if not text:
-                continue
+PALETTES = {
+    "coast": ((14, 27, 49), (65, 73, 94)),
+    "street": ((19, 24, 39), (91, 57, 54)),
+    "diner": ((37, 30, 34), (113, 72, 48)),
+    "rain": ((18, 29, 45), (52, 65, 83)),
+    "room": ((28, 25, 35), (91, 67, 57)),
+    "dawn": ((38, 35, 60), (190, 111, 77))
+}
 
-            character = line.get("character", "")
-            voice = voice_map.get(character, "alloy")
 
-            audio = client.audio.speech.create(
-                model=TTS_MODEL,
-                voice=voice,
-                input=text,
-                instructions=(
-                    f"Character: {character}. "
-                    f"Emotion: {line.get('emotion', 'natural')}. "
-                    "Perform natural dramatic dialogue. "
-                    "This is an AI-generated voice."
-                )
+def run(cmd):
+    subprocess.run(cmd, check=True)
+
+
+def font(size, bold=False):
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+    ]
+    for p in paths:
+        if Path(p).exists():
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default()
+
+
+def gradient(top, bottom):
+    img = Image.new("RGB", (W, H))
+    pix = img.load()
+    for y in range(H):
+        t = y / H
+        c = tuple(int(top[i] * (1-t) + bottom[i] * t) for i in range(3))
+        for x in range(W):
+            pix[x, y] = c
+    return img
+
+
+def wrap(draw, text, f, max_width):
+    words = text.split()
+    lines, current = [], ""
+    for word in words:
+        test = (current + " " + word).strip()
+        if draw.textbbox((0, 0), test, font=f)[2] <= max_width:
+            current = test
+        else:
+            if current:
+                lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def draw_person(draw, name, x, y, scale=1.0, facing=1):
+    c = CHARACTERS[name]
+    head = int(72 * scale)
+    body = int(205 * scale)
+
+    # Body and shoulders
+    draw.rounded_rectangle(
+        (x-head, y+head, x+head, y+head+body),
+        radius=int(35*scale), fill=c["coat"]
+    )
+
+    # Neck
+    draw.rectangle(
+        (x-int(17*scale), y+int(42*scale),
+         x+int(17*scale), y+int(90*scale)),
+        fill=c["skin"]
+    )
+
+    # Face
+    draw.ellipse(
+        (x-head//2, y-head, x+head//2, y+head//2),
+        fill=c["skin"]
+    )
+
+    # Hair
+    draw.pieslice(
+        (x-head//2-3, y-head-8, x+head//2+3, y+head//2),
+        180, 360, fill=c["hair"]
+    )
+
+    # Eyes
+    eye_y = y-int(5*scale)
+    eye_x = x + int(13*scale*facing)
+    draw.ellipse(
+        (eye_x-4, eye_y-3, eye_x+4, eye_y+4),
+        fill=(25, 22, 25)
+    )
+
+    # Small highlight
+    draw.ellipse(
+        (eye_x-2, eye_y-2, eye_x, eye_y),
+        fill=(255, 235, 220)
+    )
+
+
+def draw_background(img, mood):
+    d = ImageDraw.Draw(img, "RGBA")
+
+    if mood in ("coast", "street", "rain"):
+        # Distant city silhouettes
+        for i in range(12):
+            x = i * 115 - 20
+            height = 120 + (i * 47 % 180)
+            d.rectangle(
+                (x, 470-height, x+75, 470),
+                fill=(8, 13, 25, 180)
             )
+            for wy in range(470-height+20, 450, 35):
+                d.rectangle((x+15, wy, x+23, wy+10),
+                            fill=(235, 170, 104, 100))
 
-            count += 1
-            path = folder / f"dialogue_{count:03d}.mp3"
-            path.write_bytes(audio.read())
+    if mood in ("diner", "rain"):
+        # Diner window and counter
+        d.rounded_rectangle(
+            (80, 90, 1200, 510),
+            radius=12, fill=(15, 20, 30, 130),
+            outline=(211, 151, 94, 220), width=5
+        )
+        d.rectangle((100, 420, 1180, 500),
+                    fill=(89, 48, 39, 255))
+        d.line((100, 420, 1180, 420),
+               fill=(231, 178, 116, 255), width=5)
 
-    log(f"Generated {count} dialogue recordings.")
+    if mood == "room":
+        d.rectangle((90, 100, 1190, 570),
+                    fill=(45, 35, 37, 180))
+        d.rectangle((180, 150, 460, 470),
+                    fill=(20, 29, 42, 220))
+        d.rectangle((185, 155, 455, 465),
+                    outline=(194, 147, 100, 255), width=7)
 
-def blender_title(folder, title):
-    blender = shutil.which("blender")
+    if mood == "dawn":
+        d.ellipse((850, 95, 1080, 325),
+                  fill=(255, 190, 119, 170))
+        d.rectangle((0, 520, W, H),
+                    fill=(25, 25, 43, 130))
 
-    if not blender:
-        log("Blender unavailable; skipping 3D title slate.")
-        return None
 
-    title = title.replace('"', "'")[:60]
-    image = folder / "title.png"
-    script = folder / "title_scene.py"
+def make_scene(index, scene):
+    top, bottom = PALETTES[scene["mood"]]
+    img = gradient(top, bottom)
+    draw_background(img, scene["mood"])
+    d = ImageDraw.Draw(img, "RGBA")
 
-    script.write_text(f'''
-import bpy
-bpy.ops.object.select_all(action="SELECT")
-bpy.ops.object.delete(use_global=False)
+    # Cinematic dark vignette
+    d.rectangle((0, 0, W, 68), fill=(0, 0, 0, 100))
+    d.text((55, 22), SERIES, font=font(22, True),
+           fill=(244, 220, 195, 255))
+    d.text((W-450, 25), f"EPISODE 01  •  SCENE {index+1:02}",
+           font=font(17), fill=(230, 210, 190, 230))
 
-scene = bpy.context.scene
-scene.render.engine = "BLENDER_EEVEE_NEXT"
-scene.render.resolution_x = 1920
-scene.render.resolution_y = 1080
-scene.render.resolution_percentage = 60
-scene.render.image_settings.file_format = "PNG"
-scene.render.filepath = r"{image.as_posix()}"
+    # Scene title
+    d.text((65, 90), scene["place"], font=font(25, True),
+           fill=(245, 205, 160, 255))
 
-bpy.ops.object.text_add()
-obj = bpy.context.object
-obj.data.body = "ANIMORA ORIGINALS"
-obj.data.align_x = "CENTER"
-obj.data.extrude = 0.04
-obj.location = (0, 0, 0)
+    people = scene["people"]
+    positions = {
+        1: [(W//2, 270)],
+        2: [(W//2, 270)],
+        3: [(430, 260), (850, 260)]
+    }
+    slots = positions[len(people)]
+    for person, (x, y) in zip(people, slots):
+        draw_person(d, person, x, y, 1.35)
 
-mat = bpy.data.materials.new("Ivory")
-mat.diffuse_color = (0.95, 0.82, 0.62, 1)
-obj.data.materials.append(mat)
+    # Empty table / letter props
+    if scene["mood"] == "diner":
+        d.rounded_rectangle((430, 475, 850, 525),
+                            radius=8, fill=(95, 52, 39, 255))
+        d.rectangle((470, 520, 485, 610), fill=(55, 35, 32, 255))
+        d.rectangle((795, 520, 810, 610), fill=(55, 35, 32, 255))
 
-bpy.ops.object.text_add()
-sub = bpy.context.object
-sub.data.body = "{title}"
-sub.data.align_x = "CENTER"
-sub.data.size = 0.4
-sub.location = (0, -0.8, 0)
-sub.data.materials.append(mat)
+    if "LETTER" in scene["place"]:
+        d.rounded_rectangle((500, 430, 780, 535),
+                            radius=8, fill=(232, 213, 175, 255))
+        d.text((535, 455), "MY DARLING GIRL",
+               font=font(20, True), fill=(83, 55, 44, 255))
 
-bpy.ops.object.camera_add(location=(0, 0, 8))
-camera = bpy.context.object
-camera.data.type = "ORTHO"
-camera.data.ortho_scale = 10
-scene.camera = camera
+    # Lower cinematic caption panel
+    d.rectangle((0, 610, W, H), fill=(5, 7, 14, 210))
+    d.text((55, 628), scene["speaker"],
+           font=font(18, True), fill=(238, 174, 111, 255))
 
-bpy.ops.object.light_add(type="AREA", location=(0, 2, 5))
-bpy.context.object.data.energy = 1500
-scene.world.color = (0.008, 0.008, 0.02)
+    lines = wrap(d, scene["line"], font(25), 1120)
+    for n, line in enumerate(lines[:2]):
+        d.text((55, 660 + n*31), line,
+               font=font(25), fill=(255, 250, 242, 255))
 
-bpy.ops.render.render(write_still=True)
-''', encoding="utf-8")
+    path = WORK / f"scene_{index:02}.png"
+    img.save(path)
+    return path
 
-    command([blender, "-b", "--python", str(script)])
 
-    if not image.exists():
-        return None
+def make_ambient(path, seconds):
+    rate = 22050
+    frames = int(rate * seconds)
+    with wave.open(str(path), "w") as f:
+        f.setnchannels(1)
+        f.setsampwidth(2)
+        f.setframerate(rate)
+        chunk = []
+        for i in range(frames):
+            t = i / rate
+            envelope = 0.5 + 0.5 * math.sin(2 * math.pi * t / 13)
+            sample = (
+                math.sin(2 * math.pi * 55 * t) * 0.018 +
+                math.sin(2 * math.pi * 82.4 * t) * 0.009
+            ) * envelope
+            chunk.append(struct.pack("<h", int(sample * 32767)))
+        f.writeframes(b"".join(chunk))
 
-    video = folder / "title.mp4"
-    command([
-        "ffmpeg", "-y", "-loop", "1", "-i", str(image),
-        "-t", "3", "-vf", "scale=1920:1080,format=yuv420p",
-        "-r", "24", "-c:v", "libx264", str(video)
+
+def audio_for(scene, index):
+    path = WORK / f"voice_{index:02}.wav"
+    run([
+        "espeak-ng",
+        "-v", scene["voice"],
+        "-s", "145",
+        "-p", "48",
+        "-a", "170",
+        "-w", str(path),
+        scene["line"]
     ])
-    return video
+    with wave.open(str(path), "rb") as f:
+        duration = f.getnframes() / f.getframerate()
+    return path, duration
 
-def assemble(clips, title_clip, folder):
-    if not clips:
-        return None
 
-    ordered = ([title_clip] if title_clip else []) + clips
-    listing = folder / "concat.txt"
+def timestamp(seconds):
+    ms = int(seconds * 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02}:{m:02}:{s:02},{ms:03}"
 
-    listing.write_text(
-        "".join(f"file '{p.resolve()}'\n" for p in ordered),
+
+def create_episode():
+    OUT.mkdir(exist_ok=True)
+    WORK.mkdir(parents=True, exist_ok=True)
+
+    for p in WORK.iterdir():
+        if p.is_file():
+            p.unlink()
+
+    print("ANIMORA ZERO-COST ENGINE")
+    print("Creating episode:", TITLE)
+
+    clips = []
+    subtitles = []
+    clock = 0.0
+
+    for i, scene in enumerate(SCENES):
+        print(f"Creating scene {i+1}/{len(SCENES)}")
+
+        image = make_scene(i, scene)
+        voice, voice_duration = audio_for(scene, i)
+        duration = max(6.0, voice_duration + 2.0)
+
+        ambient = WORK / f"ambient_{i:02}.wav"
+        make_ambient(ambient, duration)
+
+        clip = WORK / f"clip_{i:02}.mp4"
+
+        run([
+            "ffmpeg", "-y",
+            "-loop", "1", "-framerate", str(FPS), "-i", str(image),
+            "-i", str(voice),
+            "-i", str(ambient),
+            "-filter_complex",
+            "[1:a]apad=pad_dur=3[voice];"
+            "[2:a]volume=0.12[amb];"
+            "[voice][amb]amix=inputs=2:duration=longest:dropout_transition=0[a]",
+            "-map", "0:v", "-map", "[a]",
+            "-vf",
+            "scale=1280:720,"
+            "zoompan=z='min(zoom+0.00035,1.045)':"
+            "d=1:s=1280x720:fps=24,"
+            "format=yuv420p",
+            "-t", str(duration),
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "25",
+            "-c:a", "aac",
+            "-b:a", "128k",
+            "-pix_fmt", "yuv420p",
+            str(clip)
+        ])
+
+        clips.append(clip)
+        subtitles.append(
+            f"{i+1}\n{timestamp(clock)} --> {timestamp(clock+duration)}\n"
+            f"{scene['speaker']}: {scene['line']}\n"
+        )
+        clock += duration
+
+    list_file = WORK / "concat.txt"
+    with open(list_file, "w", encoding="utf-8") as f:
+        for clip in clips:
+            f.write(f"file '{clip.as_posix()}'\n")
+
+    joined = WORK / "joined.mp4"
+    run([
+        "ffmpeg", "-y",
+        "-f", "concat", "-safe", "0",
+        "-i", str(list_file),
+        "-c", "copy",
+        str(joined)
+    ])
+
+    srt = OUT / "episode_01_subtitles.srt"
+    srt.write_text("\n".join(subtitles), encoding="utf-8")
+
+    final = OUT / "ANIMORA_OPEN_UNTIL_DAWN_EP01.mp4"
+    subtitle_filter = (
+        f"subtitles={srt}:force_style="
+        "'FontName=DejaVu Sans,FontSize=20,"
+        "PrimaryColour=&H00FFFFFF,OutlineColour=&H00000000,"
+        "BorderStyle=1,Outline=2,Shadow=1,Alignment=2,MarginV=25'"
+    )
+
+    run([
+        "ffmpeg", "-y",
+        "-i", str(joined),
+        "-vf", subtitle_filter,
+        "-c:v", "libx264",
+        "-preset", "ultrafast",
+        "-crf", "24",
+        "-c:a", "copy",
+        "-movflags", "+faststart",
+        str(final)
+    ])
+
+    (OUT / "episode_01_script.txt").write_text(
+        SERIES + " — " + TITLE + "\n\n" +
+        "\n\n".join(
+            f"{s['speaker']}: {s['line']}" for s in SCENES
+        ),
         encoding="utf-8"
     )
 
-    output = folder / f"ANIMORA_EPISODE_{EPISODE}.mp4"
+    print("VIDEO COMPLETE:", final)
+    print("DURATION:", round(clock, 1), "seconds")
 
-    command([
-        "ffmpeg", "-y", "-f", "concat", "-safe", "0",
-        "-i", str(listing),
-        "-c:v", "libx264", "-preset", "veryfast",
-        "-crf", "21", "-an", "-movflags", "+faststart",
-        str(output)
-    ])
+    return final
 
-    return output
 
-def telegram_send(path):
-    if not BOT_TOKEN or not CHANNEL_ID:
-        log("Telegram credentials missing.")
+def telegram_upload(video):
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    channel = os.getenv("TELEGRAM_CHANNEL_ID", "").strip()
+
+    if not token or not channel:
+        print("Telegram secrets not configured. Skipping Telegram upload.")
         return
 
-    if not path.exists() or path.stat().st_size > 49 * 1024 * 1024:
-        log(f"Skipping missing or oversized Telegram file: {path.name}")
+    import requests
+
+    size = video.stat().st_size
+    if size > 49 * 1024 * 1024:
+        print("Video exceeds the bot upload safety limit. Use GitHub artifact.")
         return
 
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument"
-
-    with path.open("rb") as file:
-        result = requests.post(
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    with video.open("rb") as f:
+        response = requests.post(
             url,
-            data={
-                "chat_id": CHANNEL_ID,
-                "caption": f"ANIMORA production: {path.name}"
-            },
-            files={"document": (path.name, file)},
+            data={"chat_id": channel,
+                  "caption": "ANIMORA ORIGINALS — OPEN UNTIL DAWN"},
+            files={"document": (video.name, f, "video/mp4")},
             timeout=300
         )
+    response.raise_for_status()
+    print("Telegram upload completed.")
 
-    if not result.ok:
-        log("Telegram error: " + result.text[:500])
-    else:
-        log("Delivered to Telegram: " + path.name)
-
-def main():
-    log("ANIMORA Production Engine starting.")
-
-    if not PAID_OK:
-        log("COST LOCK ACTIVE. No OpenAI API calls made.")
-        return
-
-    ai = client()
-
-    folder = OUT / f"episode_{EPISODE}"
-    folder.mkdir(exist_ok=True)
-
-    data = create_story(ai, folder)
-    scenes = data.get("scenes", [])[:MAX_SHOTS]
-
-    if MODE in ("images", "full"):
-        for i, scene in enumerate(scenes, 1):
-            create_image(ai, scene, i, folder)
-
-    if MODE == "full":
-        clips = []
-
-        for i, scene in enumerate(scenes, 1):
-            clips.append(create_video(scene, i, folder))
-
-        create_dialogue_audio(ai, data, folder)
-
-        title = blender_title(folder, data.get("title", "OPEN UNTIL DAWN"))
-        final_video = assemble(clips, title, folder)
-
-        if final_video:
-            telegram_send(final_video)
-
-    telegram_send(folder / "screenplay.txt")
-    telegram_send(folder / "episode.json")
-
-    log("Production workflow finished.")
 
 if __name__ == "__main__":
-    main()
+    if shutil.which("ffmpeg") is None:
+        raise SystemExit("FFmpeg is missing.")
+    if shutil.which("espeak-ng") is None:
+        raise SystemExit("eSpeak NG is missing.")
+
+    video = create_episode()
+    telegram_upload(video)
