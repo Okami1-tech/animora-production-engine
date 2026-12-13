@@ -3,197 +3,249 @@ import os
 import re
 import json
 import base64
+import shutil
 import subprocess
-import wave
-import math
-import struct
+import textwrap
 from pathlib import Path
 
+import requests
 from openai import OpenAI
+
 
 # ============================================================
 # ANIMORA ORIGINALS — CINEMATIC PRODUCTION ENGINE
-# OPEN UNTIL DAWN — EPISODE 01: THE RETURN
+# Series: OPEN UNTIL DAWN
+# Episode 1: THE RETURN
 # ============================================================
 
 ROOT = Path(__file__).parent
 OUT = ROOT / "productions"
 ASSETS = OUT / "assets"
-AUDIO = OUT / "audio"
-VIDEO = OUT / "video"
+FRAMES = ASSETS / "scenes"
+AUDIO = ASSETS / "audio"
+CLIPS = ASSETS / "clips"
 
-TEXT_MODEL = os.getenv("TEXT_MODEL", "gpt-6-luna")
-IMAGE_MODEL = os.getenv("IMAGE_MODEL", "gpt-image-2.6-flare")
-TTS_MODEL = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
+TEXT_MODEL = os.getenv("OPENAI_TEXT_MODEL", "gpt-6-luna")
+IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-flare")
+TTS_MODEL = os.getenv("OPENAI_TTS_MODEL", "gpt-4o-mini-tts")
 
 WIDTH = 1920
 HEIGHT = 1080
 FPS = 24
 
-MAX_SCENES = 14
-MAX_DIALOGUE_LINES = 65
-MIN_WORDS = 1000
-MAX_WORDS = 1350
+MIN_SCENES = 10
+MAX_SCENES = 16
 
-SERIES = "OPEN UNTIL DAWN"
-EPISODE_TITLE = "THE RETURN"
+MIN_WORDS = 1000
+MAX_WORDS = 1500
+
+MIN_RUNTIME = 480
+MAX_RUNTIME = 600
+
+TELEGRAM_LIMIT = 49 * 1024 * 1024
+
+CHARACTERS = {
+    "LENA": {
+        "voice": "marin",
+        "description": (
+            "A 26-year-old woman with warm brown skin, expressive dark "
+            "eyes, shoulder-length natural dark hair, and a thoughtful "
+            "face. Her appearance must remain consistent."
+        ),
+        "direction": "Natural, emotionally expressive young adult woman."
+    },
+    "DANIEL": {
+        "voice": "onyx",
+        "description": (
+            "A 31-year-old man with dark skin, short neat black hair, "
+            "a trimmed beard, and a calm, thoughtful expression."
+        ),
+        "direction": "Warm, grounded adult male voice, restrained emotion."
+    },
+    "MAYA": {
+        "voice": "coral",
+        "description": (
+            "A 24-year-old woman with deep brown skin, natural curly "
+            "dark hair, bright eyes, and an expressive face."
+        ),
+        "direction": "Confident, lively adult female voice."
+    },
+    "ELIAS": {
+        "voice": "ash",
+        "description": (
+            "A 22-year-old man with medium-dark skin, short textured "
+            "black hair, and a youthful expressive face."
+        ),
+        "direction": "Young adult male voice, conversational and sincere."
+    },
+    "EVELYN": {
+        "voice": "shimmer",
+        "description": (
+            "A woman in her late fifties with warm brown skin, gentle "
+            "eyes, and elegant natural dark hair with subtle grey."
+        ),
+        "direction": "Mature, gentle female voice, tender and reassuring."
+    }
+}
+
+CHARACTER_NAMES = ", ".join(CHARACTERS.keys())
 
 client = OpenAI(
-    api_key=os.environ["OPENAI_API_KEY"],
-    timeout=600,
-    max_retries=3
+    api_key=os.getenv("OPENAI_API_KEY")
 )
 
-# Distinct voices for the characters.
-VOICES = {
-    "LENA": "marin",
-    "MAYA": "coral",
-    "DANIEL": "onyx",
-    "ELIAS": "ash",
-    "NARRATOR": "cedar",
-    "EVELYN": "shimmer"
-}
-
-VOICE_DIRECTIONS = {
-    "LENA": "Young adult woman. Natural, intelligent, emotionally guarded. "
-            "Speak conversationally with restrained emotion and believable pauses.",
-    "MAYA": "Young adult woman. Warm, expressive, confident and direct. "
-            "Natural conversational rhythm.",
-    "DANIEL": "Adult man. Calm, warm, understated, slightly mysterious. "
-              "Speak naturally, never like a formal narrator.",
-    "ELIAS": "Young adult man. Energetic but emotionally complicated. "
-             "Natural conversational delivery.",
-    "NARRATOR": "Cinematic storyteller. Warm, intimate, emotionally engaging. "
-                "Avoid exaggerated trailer-announcer delivery.",
-    "EVELYN": "Mature woman. Gentle, affectionate, thoughtful and reassuring."
-}
-
-CHARACTERS = """
-LENA MORROW: 26-year-old woman, warm olive-brown skin, expressive dark
-brown eyes, long dark wavy hair, elegant but understated appearance.
-Her clothing is modern and muted. She carries grief beneath a composed exterior.
-
-MAYA BROOKS: 24-year-old woman, deep brown skin, natural textured dark hair,
-bright expressive eyes, confident posture. She works at Morrow's diner.
-
-DANIEL REED: 31-year-old man, medium brown skin, short dark hair,
-subtle stubble, thoughtful eyes, quiet presence. A regular at the diner.
-
-ELIAS MORROW: 22-year-old man, warm brown skin, short curly dark hair,
-slim build, expressive face. Lena's younger brother.
-
-EVELYN MORROW: Lena and Elias's late mother. Mature woman with warm brown
-skin and gentle eyes. Appears only in memories and flashbacks.
-"""
 
 # ============================================================
 # UTILITIES
 # ============================================================
 
-def command(args):
-    subprocess.run(args, check=True)
+def run(command):
+    subprocess.run(
+        command,
+        check=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True
+    )
 
 
-def make_directories():
-    for folder in [OUT, ASSETS, AUDIO, VIDEO]:
+def prepare_directories():
+    if OUT.exists():
+        shutil.rmtree(OUT)
+
+    for folder in [FRAMES, AUDIO, CLIPS]:
         folder.mkdir(parents=True, exist_ok=True)
 
 
-def clean_old_assets():
-    for folder in [ASSETS, AUDIO, VIDEO]:
-        for item in folder.iterdir():
-            if item.is_file():
-                item.unlink()
+def check_environment():
+    if not os.getenv("OPENAI_API_KEY"):
+        raise RuntimeError("OPENAI_API_KEY is missing.")
+
+    if shutil.which("ffmpeg") is None:
+        raise RuntimeError("FFmpeg is not installed.")
+
+    print("Environment checks passed.")
 
 
 def word_count(script):
-    words = 0
+    total = 0
+
     for scene in script["scenes"]:
         for line in scene["dialogue"]:
-            words += len(line["text"].split())
-    return words
+            total += len(line["text"].split())
+
+    return total
 
 
-def safe_text(value):
-    return str(value).replace("\x00", "").strip()
+def clean_json(text):
+    text = text.strip()
+
+    text = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        text,
+        flags=re.IGNORECASE
+    )
+
+    text = re.sub(r"\s*```$", "", text)
+
+    start = text.find("{")
+    end = text.rfind("}")
+
+    if start == -1 or end == -1:
+        raise ValueError("The screenplay response did not contain JSON.")
+
+    return json.loads(text[start:end + 1])
 
 
 # ============================================================
-# 1. SCREENPLAY GENERATION
+# 1. SCREENPLAY
 # ============================================================
 
 def create_screenplay():
-
-    print("\n[1/5] WRITING ORIGINAL SCREENPLAY...")
+    print("\n[1/5] WRITING SCREENPLAY...")
 
     prompt = f"""
-You are the head writer of ANIMORA ORIGINALS.
+You are the head writer of a world-class cinematic animated drama studio.
 
-Write a complete, emotionally powerful, original cinematic drama episode.
+Create a complete, emotionally compelling screenplay for:
 
-SERIES: {SERIES}
-EPISODE: 1
-TITLE: {EPISODE_TITLE}
+SERIES: OPEN UNTIL DAWN
+EPISODE 1: THE RETURN
+GENRE: Human drama, family, relationships, secrets and ambition.
+SETTING: Bellhaven, a fictional coastal city.
+MAIN LOCATION: Morrow's, an old family diner.
 
-SERIES PREMISE:
-In Bellhaven, Lena Morrow returns after the death of her mother Evelyn.
-She intends to sell the family's old diner, Morrow's, but discovers
-that the diner is deeply important to people in the community.
+STORY:
+Lena Morrow, 26, returns to Bellhaven after the death of her mother,
+Evelyn. She intends to sell the old family diner, Morrow's.
 
-She has thirty days to decide its future.
+But the diner is deeply connected to the lives of the people around it.
+Daniel, Maya and Elias each have their own relationship with the place.
+As Lena discovers old memories, letters and uncomfortable truths,
+she begins questioning whether leaving is really what she wants.
+
+She has 30 days to decide what to do with the diner.
 
 CHARACTERS:
-{CHARACTERS}
+LENA: 26, the daughter returning home.
+DANIEL: 31, thoughtful and quietly dependable.
+MAYA: 24, confident, expressive and emotionally perceptive.
+ELIAS: 22, connected to the Morrow family.
+EVELYN: Lena's late mother, appearing through memories and letters.
 
-REQUIREMENTS:
+CHARACTER APPEARANCE:
+{json.dumps(CHARACTERS, indent=2)}
 
-1. Write 14 connected scenes.
-2. The finished spoken dialogue should contain 1,100–1,250 words.
-3. Target runtime: 8–10 minutes.
-4. Use full character conversations, not a narration-only story.
-5. Every character must have a distinct personality.
-6. Give characters emotional reactions, interruptions, pauses,
-   disagreements, humour and believable dialogue.
-7. Do not make characters explain information they already know.
-8. Give every scene a visual direction suitable for cinematic artwork.
-9. Include a strong opening hook.
-10. Build emotional tension gradually.
-11. End with a compelling revelation or cliffhanger.
-12. Keep continuity between scenes.
-13. Do not rush the ending.
-14. Avoid generic AI dialogue and repetitive phrases.
+IMPORTANT PRODUCTION REQUIREMENTS:
 
-IMPORTANT:
-This is an original series. Do not copy existing films or shows.
+1. Write between 10 and 16 scenes.
+2. Target 1,100–1,300 spoken words.
+3. The finished episode must be suitable for 8–10 minutes.
+4. Use substantial natural conversations, not narration-only storytelling.
+5. Every scene must move the story forward.
+6. Give every character a distinct personality and voice.
+7. Dialogue must sound natural, not like an essay.
+8. Include pauses, interruptions, emotional reactions and subtext.
+9. Do not rush emotional moments.
+10. Do not resolve the entire series conflict in episode one.
+11. Include a compelling opening and an ending that makes viewers
+    want episode two.
+12. Do not include camera instructions inside dialogue.
+13. Do not create additional speaking characters.
+14. Do not use a narrator.
+15. Keep the characters' appearance consistent throughout.
 
-Return ONLY valid JSON in this structure:
+Return ONLY valid JSON in this exact structure:
 
 {{
-  "title": "THE RETURN",
-  "logline": "Short episode description",
+  "title": "The Return",
+  "series": "Open Until Dawn",
+  "episode": 1,
+  "logline": "One sentence",
   "scenes": [
     {{
-      "title": "Scene title",
       "location": "Location",
-      "time": "Time of day",
-      "visual_prompt": "Detailed cinematic image prompt. Describe camera
-      position, lighting, environment, character placement, expressions,
-      atmosphere and visual storytelling.",
+      "time": "Morning, afternoon, evening or night",
+      "visual": "Detailed cinematic visual description of the scene.",
+      "camera": "Specific cinematic camera direction.",
+      "mood": "Emotional mood",
       "dialogue": [
         {{
           "character": "LENA",
-          "text": "Dialogue here",
-          "emotion": "restrained sadness"
+          "text": "Full spoken dialogue.",
+          "emotion": "Emotional delivery direction"
         }}
       ]
     }}
   ]
 }}
 
-Allowed character names:
-LENA, MAYA, DANIEL, ELIAS, EVELYN, NARRATOR.
+Each scene must have at least two dialogue lines.
+Use only these character names:
+{CHARACTER_NAMES}
 
-The dialogue must sound natural when spoken aloud.
+Do not return Markdown or explanations.
 """
 
     response = client.responses.create(
@@ -201,141 +253,113 @@ The dialogue must sound natural when spoken aloud.
         input=prompt
     )
 
-    raw = response.output_text.strip()
+    script = clean_json(response.output_text)
 
-    # Remove optional Markdown JSON fences.
-    raw = re.sub(r"^```json\s*", "", raw)
-    raw = re.sub(r"^```\s*", "", raw)
-    raw = re.sub(r"\s*```$", "", raw)
+    if not isinstance(script.get("scenes"), list):
+        raise RuntimeError("Screenplay has no valid scenes.")
 
-    script = json.loads(raw)
+    scene_count = len(script["scenes"])
 
-    if len(script["scenes"]) != MAX_SCENES:
+    if not MIN_SCENES <= scene_count <= MAX_SCENES:
         raise RuntimeError(
-            f"Expected {MAX_SCENES} scenes; received "
-            f"{len(script['scenes'])}. No production started."
+            f"Invalid scene count: {scene_count}. "
+            f"Expected {MIN_SCENES}–{MAX_SCENES}."
         )
+
+    for index, scene in enumerate(script["scenes"], 1):
+        if not isinstance(scene.get("dialogue"), list):
+            raise RuntimeError(f"Scene {index} has invalid dialogue.")
+
+        if len(scene["dialogue"]) < 2:
+            raise RuntimeError(
+                f"Scene {index} needs at least two dialogue lines."
+            )
+
+        for line in scene["dialogue"]:
+            character = line.get("character", "").upper()
+
+            if character not in CHARACTERS:
+                raise RuntimeError(
+                    f"Unknown character in scene {index}: {character}"
+                )
+
+            if not line.get("text", "").strip():
+                raise RuntimeError(
+                    f"Empty dialogue in scene {index}."
+                )
+
+            line["character"] = character
 
     words = word_count(script)
 
-    if words < MIN_WORDS or words > MAX_WORDS:
+    if not MIN_WORDS <= words <= MAX_WORDS:
         raise RuntimeError(
-            f"Screenplay has {words} words. "
-            f"Required range: {MIN_WORDS}-{MAX_WORDS}. "
-            "No image or voice generation started."
+            f"Screenplay contains {words} spoken words. "
+            f"Expected {MIN_WORDS}–{MAX_WORDS}. "
+            "No images or voices have been generated."
         )
 
-    lines = sum(
-        len(scene["dialogue"])
-        for scene in script["scenes"]
-    )
+    with open(OUT / "screenplay.json", "w", encoding="utf-8") as file:
+        json.dump(script, file, indent=2, ensure_ascii=False)
 
-    if lines > MAX_DIALOGUE_LINES:
-        raise RuntimeError(
-            f"Too many dialogue lines: {lines}. "
-            "No voice generation started."
-        )
-
-    allowed = set(VOICES)
-
-    for scene in script["scenes"]:
-        for line in scene["dialogue"]:
-            if line["character"] not in allowed:
-                raise RuntimeError(
-                    f"Unknown character: {line['character']}"
-                )
-
-            if len(line["text"]) > 4000:
-                raise RuntimeError("Dialogue line too long.")
-
-    (OUT / "screenplay.json").write_text(
-        json.dumps(script, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
-
-    readable = []
-
-    for scene in script["scenes"]:
-        readable.append("\n\n" + "=" * 60)
-        readable.append(scene["title"].upper())
-        readable.append(scene["location"])
-        for line in scene["dialogue"]:
-            readable.append(
-                f"\n{line['character']}: {line['text']}"
-            )
-
-    (OUT / "screenplay.txt").write_text(
-        "\n".join(readable),
-        encoding="utf-8"
-    )
-
-    print("Screenplay complete.")
-    print("Words:", words)
-    print("Scenes:", len(script["scenes"]))
-    print("Dialogue lines:", lines)
+    print(f"Screenplay accepted: {scene_count} scenes.")
+    print(f"Spoken words: {words}")
 
     return script
 
 
 # ============================================================
-# 2. CINEMATIC IMAGE GENERATION
+# 2. CINEMATIC SCENE IMAGES
 # ============================================================
 
 def create_scene_images(script):
+    print("\n[2/5] GENERATING CINEMATIC SCENES...")
 
-    print("\n[2/5] GENERATING CINEMATIC SCENE ARTWORK...")
+    image_paths = []
 
-    for index, scene in enumerate(script["scenes"], start=1):
+    character_reference = "\n".join(
+        f"{name}: {info['description']}"
+        for name, info in CHARACTERS.items()
+    )
 
-        output = ASSETS / f"scene_{index:02}.png"
-
-        print(
-            f"Generating scene artwork "
-            f"{index}/{MAX_SCENES}: {scene['title']}"
-        )
+    for index, scene in enumerate(script["scenes"], 1):
+        print(f"Generating scene {index}/{len(script['scenes'])}...")
 
         prompt = f"""
-Create an exceptionally detailed cinematic animated film still.
+Create a premium cinematic 3D animated film frame.
 
-SERIES: OPEN UNTIL DAWN
-SCENE: {scene['title']}
+FILM: OPEN UNTIL DAWN — THE RETURN
+SCENE: {index}
+
+VISUAL DIRECTION:
+{scene['visual']}
+
 LOCATION: {scene['location']}
 TIME: {scene['time']}
+MOOD: {scene['mood']}
 
-CHARACTER REFERENCE DESCRIPTIONS:
-{CHARACTERS}
+CHARACTER APPEARANCE REFERENCE:
+{character_reference}
 
-SCENE DIRECTION:
-{scene['visual_prompt']}
-
-VISUAL QUALITY:
-
-Premium cinematic stylized 3D animated drama.
-Sophisticated character design.
-Beautifully detailed faces and expressive eyes.
-Natural skin shading and detailed hair.
-Realistic fabric and clothing textures.
-Physically believable cinematic lighting.
-Beautiful environmental detail.
-Professional film composition.
-Subtle atmospheric depth.
-Natural human proportions.
-Emotionally readable expressions.
+ART DIRECTION:
+High-end theatrical animated drama.
+Beautiful cinematic lighting.
+Realistic materials and detailed environments.
+Expressive faces and believable body language.
+Natural proportions.
+Carefully composed cinematic framing.
+Subtle filmic color grading.
+Professional feature-film quality.
 
 CAMERA:
-Wide cinematic 16:9 composition.
-Professional film still.
-Carefully composed foreground, middle ground and background.
-Characters must be positioned clearly.
-No split screens.
-No collages.
-No storyboard panels.
-No text.
-No watermarks.
+{scene.get('camera', 'Cinematic medium-wide composition.')}
 
-Maintain the established character descriptions.
-Do not invent additional main characters.
-The result should look like a frame from a premium animated drama film.
+CONTINUITY:
+Characters must retain their established facial features,
+skin tones, hairstyles, ages and clothing throughout the film.
+Do not add text, subtitles, logos or watermarks.
+
+Landscape 16:9 composition.
 """
 
         result = client.images.generate(
@@ -343,397 +367,310 @@ The result should look like a frame from a premium animated drama film.
             prompt=prompt,
             size="1536x864",
             quality="high",
-            output_format="png"
+            output_format="png",
+            n=1
         )
 
-        encoded = result.data[0].b64_json
+        image_bytes = base64.b64decode(
+            result.data[0].b64_json
+        )
 
-        if not encoded:
-            raise RuntimeError(
-                f"No image returned for scene {index}"
-            )
+        path = FRAMES / f"scene_{index:02d}.png"
+        path.write_bytes(image_bytes)
 
-        output.write_bytes(base64.b64decode(encoded))
+        image_paths.append(path)
 
-    print("All scene artwork generated.")
+    return image_paths
 
 
 # ============================================================
-# 3. CHARACTER DIALOGUE GENERATION
+# 3. CHARACTER VOICES
 # ============================================================
 
 def create_dialogue_audio(script):
+    print("\n[3/5] GENERATING CHARACTER VOICES...")
 
-    print("\n[3/5] GENERATING CHARACTER PERFORMANCES...")
+    audio_items = []
+    line_number = 0
 
-    dialogue_index = 0
-    timeline = []
-
-    for scene_index, scene in enumerate(
-        script["scenes"], start=1
-    ):
-
+    for scene_index, scene in enumerate(script["scenes"], 1):
         for line in scene["dialogue"]:
-
-            dialogue_index += 1
+            line_number += 1
 
             character = line["character"]
-            text = safe_text(line["text"])
-            emotion = safe_text(line["emotion"])
-
-            voice = VOICES[character]
-
-            output = AUDIO / f"line_{dialogue_index:03}.mp3"
+            details = CHARACTERS[character]
 
             print(
-                f"Voice {dialogue_index}: "
-                f"{character} — {emotion}"
+                f"Voice {line_number}: "
+                f"{character} — scene {scene_index}"
             )
 
-            instructions = (
-                VOICE_DIRECTIONS[character]
-                + f" Emotion: {emotion}. "
-                + "Deliver this as a believable performance in an "
-                "animated drama. Use natural pauses, varied intonation "
-                "and conversational pacing. Do not sound like a robot "
-                "or a newsreader. Do not add extra words."
-            )
-
-            speech = client.audio.speech.create(
+            response = client.audio.speech.create(
                 model=TTS_MODEL,
-                voice=voice,
-                input=text,
-                instructions=instructions,
+                voice=details["voice"],
+                input=line["text"],
+                instructions=(
+                    f"{details['direction']} "
+                    f"Emotional direction: {line.get('emotion', 'Natural')}. "
+                    "Speak naturally, with realistic pacing and clear "
+                    "pronunciation. Avoid robotic delivery. "
+                    "Do not read stage directions."
+                ),
                 response_format="mp3",
                 speed=1.0
             )
 
-            speech.stream_to_file(output)
+            path = AUDIO / f"line_{line_number:03d}.mp3"
+            response.stream_to_file(path)
 
-            timeline.append({
+            audio_items.append({
                 "scene": scene_index,
                 "character": character,
-                "text": text,
-                "emotion": emotion,
-                "audio": str(output)
+                "text": line["text"],
+                "audio": path
             })
 
-    (OUT / "dialogue_timeline.json").write_text(
-        json.dumps(timeline, indent=2, ensure_ascii=False),
-        encoding="utf-8"
-    )
-
-    print("All dialogue recordings generated.")
-
-    return timeline
+    return audio_items
 
 
 # ============================================================
 # 4. VIDEO ASSEMBLY
 # ============================================================
 
-def get_duration(path):
+def get_audio_duration(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(path)
+        ],
+        capture_output=True,
+        text=True,
+        check=True
+    )
 
-    result = subprocess.check_output([
-        "ffprobe",
-        "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1",
-        str(path)
-    ], text=True)
-
-    return float(result.strip())
+    return float(result.stdout.strip())
 
 
-def srt_time(seconds):
+def seconds_to_srt(seconds):
+    milliseconds = int(round(seconds * 1000))
 
-    ms = int(seconds * 1000)
+    hours = milliseconds // 3600000
+    milliseconds %= 3600000
 
-    hours = ms // 3600000
-    ms %= 3600000
+    minutes = milliseconds // 60000
+    milliseconds %= 60000
 
-    minutes = ms // 60000
-    ms %= 60000
-
-    seconds_part = ms // 1000
-    milliseconds = ms % 1000
+    secs = milliseconds // 1000
+    milliseconds %= 1000
 
     return (
-        f"{hours:02}:{minutes:02}:"
-        f"{seconds_part:02},{milliseconds:03}"
+        f"{hours:02d}:{minutes:02d}:{secs:02d},"
+        f"{milliseconds:03d}"
     )
 
 
-def make_music(duration, path):
-
-    rate = 44100
-
-    chords = [
-        (110.00, 164.81, 220.00),
-        (98.00, 146.83, 196.00),
-        (130.81, 164.81, 196.00),
-        (110.00, 164.81, 220.00)
-    ]
-
-    frames = int(rate * duration)
-
-    with wave.open(str(path), "wb") as output:
-        output.setnchannels(2)
-        output.setsampwidth(2)
-        output.setframerate(rate)
-
-        buffer = bytearray()
-
-        for i in range(frames):
-
-            t = i / rate
-
-            chord = chords[
-                min(int(t // 25), len(chords)-1)
-            ]
-
-            fade = min(1.0, t / 5, (duration-t) / 6)
-
-            sample = 0
-
-            for frequency in chord:
-                sample += math.sin(
-                    2 * math.pi * frequency * t
-                ) * 0.018
-
-            sample *= fade
-
-            value = max(
-                -32767,
-                min(32767, int(sample * 32767))
-            )
-
-            buffer.extend(struct.pack("<hh", value, value))
-
-            if len(buffer) >= 65536:
-                output.writeframesraw(buffer)
-                buffer.clear()
-
-        if buffer:
-            output.writeframesraw(buffer)
-
-
-def create_video(script, timeline):
-
-    print("\n[4/5] EDITING CINEMATIC EPISODE...")
+def create_video(script, image_paths, audio_items):
+    print("\n[4/5] ASSEMBLING CINEMATIC EPISODE...")
 
     clips = []
     subtitles = []
-    current_time = 0.0
+    timeline = 0.0
 
-    line_number = 0
+    for index, item in enumerate(audio_items, 1):
+        scene_number = item["scene"]
+        image_path = image_paths[scene_number - 1]
+        audio_path = item["audio"]
 
-    for scene_index, scene in enumerate(
-        script["scenes"], start=1
-    ):
+        duration = get_audio_duration(audio_path)
 
-        image = ASSETS / f"scene_{scene_index:02}.png"
+        clip_path = CLIPS / f"clip_{index:03d}.mp4"
 
-        for line in scene["dialogue"]:
+        frames = max(1, int(duration * FPS))
 
-            line_number += 1
+        # Gentle cinematic movement across each still image.
+        zoom_filter = (
+            f"scale=2200:1238,"
+            f"zoompan=z='min(zoom+0.00035,1.08)':"
+            f"x='iw/2-(iw/zoom/2)':"
+            f"y='ih/2-(ih/zoom/2)':"
+            f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},"
+            f"format=yuv420p"
+        )
 
-            audio = Path(
-                timeline[line_number-1]["audio"]
-            )
+        run([
+            "ffmpeg", "-y",
+            "-loop", "1",
+            "-i", str(image_path),
+            "-i", str(audio_path),
+            "-vf", zoom_filter,
+            "-t", str(duration),
+            "-r", str(FPS),
+            "-c:v", "libx264",
+            "-preset", "veryfast",
+            "-crf", "20",
+            "-c:a", "aac",
+            "-b:a", "160k",
+            "-ar", "44100",
+            "-ac", "2",
+            "-shortest",
+            str(clip_path)
+        ])
 
-            duration = get_duration(audio)
-            clip_duration = duration + 0.65
+        clips.append(clip_path)
 
-            clip = VIDEO / f"shot_{line_number:03}.mp4"
+        start = timeline
+        end = timeline + duration
 
-            print(
-                f"Rendering shot {line_number}/"
-                f"{len(timeline)}"
-            )
+        subtitles.append(
+            f"{len(subtitles) + 1}\n"
+            f"{seconds_to_srt(start)} --> "
+            f"{seconds_to_srt(end)}\n"
+            f"{item['character']}: {item['text']}\n"
+        )
 
-            # Slow cinematic zoom and camera drift.
-            zoom = (
-                "zoompan="
-                "z='min(zoom+0.00025,1.035)':"
-                "x='iw/2-(iw/zoom/2)+2*sin(on/100)':"
-                "y='ih/2-(ih/zoom/2)':"
-                "d=1:s=1920x1080:fps=24"
-            )
+        timeline = end
 
-            command([
-                "ffmpeg", "-y",
-                "-loop", "1",
-                "-i", str(image),
-                "-i", str(audio),
-                "-vf",
-                f"scale=1920:1080:force_original_aspect_ratio=increase,"
-                f"crop=1920:1080,{zoom},format=yuv420p",
-                "-af", "apad=pad_dur=0.65",
-                "-t", str(clip_duration),
-                "-r", str(FPS),
-                "-c:v", "libx264",
-                "-preset", "veryfast",
-                "-crf", "20",
-                "-c:a", "aac",
-                "-b:a", "192k",
-                "-pix_fmt", "yuv420p",
-                str(clip)
-            ])
+        print(
+            f"Rendered dialogue clip {index}/{len(audio_items)}"
+        )
 
-            clips.append(clip)
+    concat_file = ASSETS / "concat.txt"
 
-            subtitle = (
-                f"{line['character']}: {line['text']}"
-            )
+    with open(concat_file, "w", encoding="utf-8") as file:
+        for clip in clips:
+            safe_path = str(clip.resolve()).replace("'", "'\\''")
+            file.write(f"file '{safe_path}'\n")
 
-            subtitles.append(
-                f"{line_number}\n"
-                f"{srt_time(current_time)} --> "
-                f"{srt_time(current_time + duration)}\n"
-                f"{subtitle}\n"
-            )
-
-            current_time += clip_duration
-
-    srt_file = OUT / "episode_01_subtitles.srt"
-
-    srt_file.write_text(
+    subtitle_file = OUT / "subtitles.srt"
+    subtitle_file.write_text(
         "\n".join(subtitles),
         encoding="utf-8"
     )
 
-    concat_file = VIDEO / "concat.txt"
+    raw_video = OUT / "episode_raw.mp4"
 
-    with concat_file.open("w", encoding="utf-8") as f:
-        for clip in clips:
-            f.write(f"file '{clip.resolve().as_posix()}'\n")
-
-    silent_join = VIDEO / "silent_join.mp4"
-
-    command([
+    run([
         "ffmpeg", "-y",
         "-f", "concat",
         "-safe", "0",
         "-i", str(concat_file),
-        "-an",
-        "-c:v", "copy",
-        str(silent_join)
+        "-c", "copy",
+        str(raw_video)
     ])
 
-    music = AUDIO / "score.wav"
+    # Add a quiet ambient musical bed.
+    final_video = OUT / "OPEN_UNTIL_DAWN_EPISODE_01.mp4"
 
-    make_music(current_time, music)
-
-    raw_audio = VIDEO / "mixed_audio.m4a"
-
-    command([
-        "ffmpeg", "-y",
-        "-i", str(concat_file),
-        "-i", str(music),
-        "-filter_complex",
-        "[0:a]concat=n=" + str(len(clips)) +
-        ":v=0:a=1[voices];"
-        "[1:a]volume=0.22[music];"
-        "[voices][music]amix=inputs=2:"
-        "duration=first:dropout_transition=2[a]",
-        "-map", "[a]",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        str(raw_audio)
-    ])
-
-    final = OUT / "ANIMORA_OPEN_UNTIL_DAWN_EP01.mp4"
+    subtitle_path = str(subtitle_file.resolve())
+    subtitle_path = subtitle_path.replace("\\", "/")
+    subtitle_path = subtitle_path.replace(":", r"\:")
+    subtitle_path = subtitle_path.replace("'", r"\'")
 
     subtitle_filter = (
-        f"subtitles={srt_file}:force_style="
-        "'FontName=DejaVu Sans,FontSize=22,"
-        "PrimaryColour=&H00FFFFFF,"
-        "OutlineColour=&H00000000,"
-        "BorderStyle=1,Outline=2,Shadow=1,"
-        "Alignment=2,MarginV=45'"
+        f"subtitles='{subtitle_path}':"
+        "force_style='FontName=DejaVu Sans,"
+        "FontSize=20,PrimaryColour=&H00FFFFFF,"
+        "OutlineColour=&H80000000,BorderStyle=1,"
+        "Outline=2,Shadow=1,Alignment=2,MarginV=45'"
     )
 
-    command([
+    run([
         "ffmpeg", "-y",
-        "-i", str(silent_join),
-        "-i", str(raw_audio),
+        "-i", str(raw_video),
+        "-f", "lavfi",
+        "-i", "sine=frequency=110:sample_rate=44100",
+        "-filter_complex",
+        (
+            "[1:a]lowpass=f=250,volume=0.025,"
+            "afade=t=in:st=0:d=5,"
+            "afade=t=out:st=470:d=10[music];"
+            "[0:a]volume=1.0[dialogue];"
+            "[dialogue][music]amix=inputs=2:"
+            "duration=first:dropout_transition=2[audio]"
+        ),
         "-vf", subtitle_filter,
         "-map", "0:v",
-        "-map", "1:a",
+        "-map", "[audio]",
         "-c:v", "libx264",
         "-preset", "veryfast",
-        "-crf", "19",
+        "-crf", "21",
         "-c:a", "aac",
         "-b:a", "192k",
+        "-pix_fmt", "yuv420p",
         "-movflags", "+faststart",
-        "-shortest",
-        str(final)
+        str(final_video)
     ])
 
-    actual_duration = get_duration(final)
+    duration = get_audio_duration(final_video)
 
-    print("Final video:", final)
-    print("Runtime:", round(actual_duration / 60, 2), "minutes")
-
-    if actual_duration < 480 or actual_duration > 600:
+    if not MIN_RUNTIME <= duration <= MAX_RUNTIME:
         raise RuntimeError(
-            "Final runtime is outside the 8–10 minute target. "
-            "Review the screenplay and regenerate before publishing."
+            f"Final runtime is {duration / 60:.2f} minutes. "
+            "The target is 8–10 minutes. "
+            "Review the screenplay before producing another paid run."
         )
 
-    return final
+    print(f"Final runtime: {duration / 60:.2f} minutes.")
+
+    return final_video
 
 
 # ============================================================
 # 5. TELEGRAM DELIVERY
 # ============================================================
 
-def telegram_delivery(video):
-
+def send_to_telegram(video_path):
     print("\n[5/5] DELIVERING EPISODE...")
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN", "")
-    channel = os.getenv("TELEGRAM_CHANNEL_ID", "")
+    token = os.getenv("TELEGRAM_BOT_TOKEN")
+    channel = os.getenv("TELEGRAM_CHANNEL_ID")
 
     if not token or not channel:
-        print("Telegram not configured. Artifact will be saved.")
+        print("Telegram secrets missing. Video remains in artifact.")
         return
 
-    import requests
+    size = video_path.stat().st_size
 
-    if video.stat().st_size > 49 * 1024 * 1024:
-        print("Video is larger than Telegram bot upload limit.")
-        print("Use the GitHub Actions artifact instead.")
+    if size > TELEGRAM_LIMIT:
+        print(
+            "Video exceeds the Telegram upload limit configured "
+            "for this workflow. It will remain in GitHub artifacts."
+        )
         return
 
-    endpoint = (
-        f"https://api.telegram.org/bot{token}/sendDocument"
-    )
+    url = f"https://api.telegram.org/bot{token}/sendVideo"
 
-    with video.open("rb") as file:
+    with open(video_path, "rb") as video:
         response = requests.post(
-            endpoint,
+            url,
             data={
                 "chat_id": channel,
                 "caption": (
                     "ANIMORA ORIGINALS\n"
-                    "OPEN UNTIL DAWN — EPISODE 01: THE RETURN"
-                )
+                    "OPEN UNTIL DAWN — EPISODE 1\n"
+                    "THE RETURN"
+                ),
+                "supports_streaming": "true"
             },
             files={
-                "document": (
-                    video.name,
-                    file,
+                "video": (
+                    video_path.name,
+                    video,
                     "video/mp4"
                 )
             },
-            timeout=300
+            timeout=600
         )
 
-    response.raise_for_status()
+    if not response.ok:
+        raise RuntimeError(
+            f"Telegram delivery failed: {response.text}"
+        )
 
-    print("Telegram delivery successful.")
+    print("Episode successfully delivered to Telegram.")
 
 
 # ============================================================
@@ -741,40 +678,39 @@ def telegram_delivery(video):
 # ============================================================
 
 def main():
-
-    print("=" * 65)
+    print("=" * 55)
     print("ANIMORA ORIGINALS")
     print("CINEMATIC PRODUCTION ENGINE")
-    print("=" * 65)
+    print("=" * 55)
 
-    if not os.getenv("OPENAI_API_KEY"):
-        raise RuntimeError("OPENAI_API_KEY is missing.")
-
-    for tool in ["ffmpeg", "ffprobe"]:
-        if subprocess.run(
-            ["which", tool],
-            capture_output=True
-        ).returncode != 0:
-            raise RuntimeError(f"{tool} is not installed.")
-
-    make_directories()
-    clean_old_assets()
+    check_environment()
+    prepare_directories()
 
     script = create_screenplay()
 
-    create_scene_images(script)
+    print("\nPaid production will now begin:")
+    print(f"Scenes: {len(script['scenes'])}")
+    print(f"Spoken words: {word_count(script)}")
+    print(f"Image model: {IMAGE_MODEL}")
+    print(f"Voice model: {TTS_MODEL}")
 
-    timeline = create_dialogue_audio(script)
+    images = create_scene_images(script)
+    audio = create_dialogue_audio(script)
 
-    video = create_video(script, timeline)
+    video = create_video(script, images, audio)
 
-    telegram_delivery(video)
+    send_to_telegram(video)
 
-    print("\n" + "=" * 65)
-    print("ANIMORA EPISODE PRODUCTION COMPLETE")
-    print(video)
-    print("=" * 65)
+    print("\n" + "=" * 55)
+    print("ANIMORA PRODUCTION COMPLETE")
+    print(f"VIDEO: {video}")
+    print("=" * 55)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print("\nPRODUCTION FAILED")
+        print(str(error))
+        raise
